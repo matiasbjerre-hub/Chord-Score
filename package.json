@@ -1,0 +1,7 @@
+{
+  "name": "chord-score",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node scripts/smoke-auth.mjs" },
+  "dependencies": { "@neondatabase/serverless": "^1.0.0" }
+}
