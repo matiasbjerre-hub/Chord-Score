@@ -1,56 +1,52 @@
-// Vercel serverless-funktion: hent eller opdatér den indloggede brugers gemte data
-// (favoritter, transponeringer, egne uploads, afsnitsrettelser). Gæster har ingen konto —
-// de får {guest:true}, og appen falder tilbage til localStorage i browseren for dem.
+// Vercel serverless-funktion: hent eller opdatér den indloggede brugers gemte ting
+// (favoritter, egne sange og egne rettelser). Gæster har ingen konto — de får {guest:true},
+// og appen gemmer deres ting i browseren.
 import { getUserIdFromRequest } from "../lib/cookie.js";
-import { getUser, saveUser } from "../lib/store.js";
+import { getUser, getItems, applyOps } from "../lib/store.js";
 
-const SAVE_KEYS = ["favorites", "songOverrides", "uploads"];
+const KINDS = ["favorite", "override", "upload"];
 
-function pick(obj, keys) {
-  const out = {};
-  for (const k of keys) out[k] = obj[k];
-  return out;
+function validOps(ops) {
+  return Array.isArray(ops) && ops.length > 0 && ops.length <= 1000 && ops.every((o) =>
+    o && KINDS.includes(o.kind) && typeof o.key === "string" && o.key && o.key.length <= 300 &&
+    o.value !== undefined && JSON.stringify(o.value).length <= 20_000);
 }
 
 export default async function handler(req, res) {
-  const userId = getUserIdFromRequest(req);
-  if (!userId) {
-    res.status(200).json({ guest: true });
-    return;
-  }
-
+  res.setHeader("Cache-Control", "no-store");
   try {
+    const userId = getUserIdFromRequest(req);
+    const user = userId ? await getUser(userId) : null;
+
     if (req.method === "GET") {
-      const user = await getUser(userId);
       if (!user) {
         res.status(200).json({ guest: true });
         return;
       }
-      res.status(200).json({ guest: false, name: user.name, ...pick(user, SAVE_KEYS) });
+      res.status(200).json({ guest: false, ...user, items: await getItems(user.id) });
       return;
     }
 
     if (req.method === "POST") {
       const body = req.body || {};
-      if (JSON.stringify(body).length > 200_000) {
-        res.status(413).json({ error: "For meget data at gemme på én gang." });
+      // userId sendes med, så ændringer fra en gammel fane aldrig havner hos en anden bruger.
+      if (!user || body.userId !== user.id) {
+        res.status(401).json({ error: "Du er ikke logget ind som den bruger længere." });
         return;
       }
-      const user = await getUser(userId);
-      if (!user) {
-        res.status(401).json({ error: "Ukendt bruger." });
+      if (!validOps(body.ops)) {
+        res.status(400).json({ error: "Ugyldige data." });
         return;
       }
-      for (const key of SAVE_KEYS) {
-        if (key in body) user[key] = body[key];
-      }
-      await saveUser(userId, user);
-      res.status(200).json({ guest: false, name: user.name, ...pick(user, SAVE_KEYS) });
+      const unique = new Map(body.ops.map((o) => [o.kind + "|" + o.key, { kind: o.kind, key: o.key, value: o.value }]));
+      await applyOps(user.id, [...unique.values()]);
+      res.status(200).json({ ok: true });
       return;
     }
 
     res.status(405).json({ error: "Kun GET/POST er understøttet." });
   } catch (err) {
-    res.status(500).json({ error: "Uventet fejl.", detail: String(err).slice(0, 300) });
+    console.error(err);
+    res.status(500).json({ error: "Uventet fejl." });
   }
 }

@@ -55,6 +55,7 @@
   #songresults .sr-del{flex:0 0 auto;background:transparent;border:0;color:var(--muted);font-size:15px;
     cursor:pointer;padding:2px 7px;border-radius:6px;line-height:1}
   #songresults .sr-del:hover{color:var(--root);background:#241417}
+  [hidden]{display:none !important}
   #songresults .sr-fav{flex:0 0 auto;background:transparent;border:0;color:var(--muted);font-size:15px;cursor:pointer;line-height:1;padding:2px 4px}
   #songresults .sr-fav.on,#songresults .sr-fav:hover{color:var(--gold)}
 
@@ -146,6 +147,7 @@
   <div class="row" style="align-items:center;gap:10px">
     <span class="hint" id="authStateText" style="margin:0">Gæst — dine sange gemmes kun i denne browser.</span>
     <div style="flex:1"></div>
+    <button id="authCodeBtn" class="btn" style="flex:0 0 auto" hidden>Vis min kode</button>
     <button id="authToggleBtn" class="btn" style="flex:0 0 auto">Log ind / opret bruger</button>
   </div>
   <div id="authPanel" hidden style="margin-top:14px">
@@ -160,8 +162,11 @@
       </div>
       <button id="authSubmitBtn" class="btn" style="flex:0 0 auto">Opret bruger</button>
     </div>
-    <div id="authStatus" class="hint" aria-live="polite"></div>
+    <label id="authImportRow" class="hint" style="display:flex;gap:8px;align-items:center" hidden>
+      <input id="authImport" type="checkbox" checked> Tag sange og favoritter fra denne browser med
+    </label>
   </div>
+  <div id="authStatus" class="hint" aria-live="polite"></div>
 </div>
 
 <div class="card">
@@ -175,6 +180,7 @@
     <button id="uploadpdfbtn" class="btn" style="flex:0 0 auto">📄 Upload PDF</button>
     <input id="pdffile" type="file" accept="application/pdf" style="display:none">
     <button id="savesong" class="btn" style="flex:0 0 auto">💾 Gem som sang</button>
+    <button id="resetsong" class="btn" style="flex:0 0 auto" hidden>↩ Gendan original</button>
   </div>
   <div id="pdfstatus" class="hint" style="margin:-10px 0 12px"></div>
 
@@ -1049,13 +1055,13 @@ function parseInput(){
   });
   if(active>=song.length) active=Math.max(0,song.length-1);
   refresh();
-  scheduleOverrideSave();
 }
 $("inp").addEventListener("input", ()=>{
   baseChordInput=$("inp").value; songForm=null; fullFormOn=false; songLyrics=null;
-  if(!$("inp").value.trim()) currentSongKey=null;
+  if(!$("inp").value.trim()) setCurrentSong(null);
   updateFormSegAvailability(); setSeg("#formseg","form","once");
   parseInput();
+  saveOverride();
 });
 function detectFlatPref(str){ return /[A-Ga-g]b(?![A-Za-z])/.test(str); }
 function transposeToken(tok, semi, useFlat){
@@ -1080,13 +1086,14 @@ function transposeInput(semi){
   $("inp").value = transposeText(cur, semi);
   if(baseChordInput!=null) baseChordInput = transposeText(baseChordInput, semi);
   parseInput();
+  saveOverride();
 }
 $("transup").onclick=()=> transposeInput(1);
 $("transdown").onclick=()=> transposeInput(-1);
 document.querySelectorAll("#instseg button").forEach(b=> b.onclick=()=>{ instrument=b.dataset.inst; setSeg("#instseg","inst",instrument); applyInstrumentUI(); refresh(); });
 document.querySelectorAll("#handseg button").forEach(b=> b.onclick=()=>{ hand=b.dataset.hand; setSeg("#handseg","hand",hand); refresh(); });
 document.querySelectorAll("#modeseg button").forEach(b=> b.onclick=()=>{ mode=b.dataset.mode; setSeg("#modeseg","mode",mode); refresh(); });
-document.querySelectorAll("#bpcseg button").forEach(b=> b.onclick=()=>{ bpc=+b.dataset.b; setSeg("#bpcseg","b",b.dataset.b); writeURL(); });
+document.querySelectorAll("#bpcseg button").forEach(b=> b.onclick=()=>{ bpc=+b.dataset.b; setSeg("#bpcseg","b",b.dataset.b); writeURL(); saveOverride(); });
 document.querySelectorAll("#formseg button").forEach(b=> b.onclick=()=>{
   if(b.disabled) return;
   fullFormOn = b.dataset.form==="full";
@@ -1101,12 +1108,14 @@ $("copybtn").onclick=()=>{
 };
 
 /* ---------- konto (login/gæst) ----------
-   Gæster gemmes udelukkende lokalt (som "mine sange" altid har gjort). Logger man ind,
-   bliver den samme lokale localStorage brugt som cache, og hvert kald der alligevel gemmer
-   lokalt, sender også ændringen til /api/me — så kontoen virker på tværs af browsere/enheder
-   uden at gæste-flowet skal kende til login overhovedet. */
+   Gæster gemmer kun i browseren. For en indlogget bruger er serveren facit, og browseren holder
+   en kopi pr. bruger, så flere kan bruge samme enhed uden at få blandet deres ting sammen.
+   Ændringer lægges i en kø, der også overlever, at man er offline. */
+const ACCOUNT_KEY = "klaver-akkorder:konto";
+const PENDING_KEY = "klaver-akkorder:venter";
 const FAVORITES_KEY = "klaver-akkorder:favoritter";
 const OVERRIDES_KEY = "klaver-akkorder:mine-rettelser";
+const MY_SONGS_KEY = "klaver-akkorder:mine-sange";
 function loadLocal(key, fallback){
   try{ const raw=localStorage.getItem(key); return raw? JSON.parse(raw) : fallback; }
   catch(e){ return fallback; }
@@ -1115,114 +1124,200 @@ function saveLocal(key, value){
   try{ localStorage.setItem(key, JSON.stringify(value)); }
   catch(e){ /* localStorage utilgængelig (privat tilstand e.l.) — springes stille over */ }
 }
+function removeLocal(key){ try{ localStorage.removeItem(key); } catch(e){} }
 function songKey(s){ return normalizeText(s.t||"")+"|"+normalizeText(s.a||""); }
 
-let account = { guest:true, name:null, favorites:[], songOverrides:{} };
-let currentSongKey = null;
-
-function syncAccountField(key, value){
-  if(account.guest) return;
-  fetch("/api/me",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({[key]:value})}).catch(()=>{});
+let user = loadLocal(ACCOUNT_KEY, null); // {id, name, code} eller null for gæst
+let account = { favorites:[], songOverrides:{} };
+let currentSong = null; // {key, orig} — sangen der er åben, så rettelser gemmes på den
+function scoped(key){ return user ? key+":"+user.id : key; }
+function readAccountCache(){
+  account = { favorites: loadLocal(scoped(FAVORITES_KEY), []), songOverrides: loadLocal(scoped(OVERRIDES_KEY), {}) };
 }
-function mergeSongLists(a,b){ const m=new Map(); [...a,...b].forEach(s=>m.set(s.t,s)); return [...m.values()]; }
-function mergeArrays(a,b){ return [...new Set([...a,...b])]; }
+
+/* kø af ændringer til serveren */
+let flushTimer=null, flushing=null;
+function recordChange(kind, key, value){
+  if(!user) return;
+  const pending=loadLocal(scoped(PENDING_KEY), {});
+  pending[kind+"|"+key]={kind, key, value};
+  saveLocal(scoped(PENDING_KEY), pending);
+  clearTimeout(flushTimer); flushTimer=setTimeout(flushChanges, 800);
+}
+function flushChanges(){
+  if(!flushing) flushing=doFlush().finally(()=>{ flushing=null; });
+  return flushing;
+}
+async function doFlush(){
+  while(user){
+    const key=scoped(PENDING_KEY);
+    const ops=Object.values(loadLocal(key, {})).slice(0, 200);
+    if(!ops.length) return true;
+    let resp;
+    try{
+      resp=await fetch("/api/me",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({userId:user.id, ops})});
+    } catch(e){ return false; } // offline — køen sendes næste gang
+    if(!resp.ok && resp.status!==400) return false;
+    const now=loadLocal(key, {});
+    ops.forEach(o=>{ // fjern kun det sendte, ikke noget der er ændret imens
+      const k=o.kind+"|"+o.key;
+      if(now[k] && JSON.stringify(now[k])===JSON.stringify(o)) delete now[k];
+    });
+    saveLocal(key, now);
+  }
+  return true;
+}
 
 async function loadAccount(){
-  account.favorites = loadLocal(FAVORITES_KEY, []);
-  account.songOverrides = loadLocal(OVERRIDES_KEY, {});
+  let data;
   try{
-    const resp = await fetch("/api/me");
-    const data = await resp.json();
-    if(resp.ok && !data.guest){
-      account = {
-        guest:false, name:data.name,
-        favorites: mergeArrays(data.favorites||[], account.favorites),
-        songOverrides: {...(data.songOverrides||{}), ...account.songOverrides},
-      };
-      saveLocal(FAVORITES_KEY, account.favorites);
-      saveLocal(OVERRIDES_KEY, account.songOverrides);
-      syncAccountField("favorites", account.favorites);
-      syncAccountField("songOverrides", account.songOverrides);
-      saveMySongs(mergeSongLists(data.uploads||[], loadMySongs())); // synker "mine sange" begge veje
-    }
-  } catch(e){ /* offline/fejl — fortsætter som gæst med det lokale */ }
+    if(user) await flushChanges();
+    const resp=await fetch("/api/me");
+    if(!resp.ok) throw new Error();
+    data=await resp.json();
+  } catch(e){ readAccountCache(); renderAuthUI(); return; } // offline — brug kopien i browseren
+  user = data.guest ? null : {id:data.id, name:data.name, code:data.code};
+  if(user){
+    saveLocal(ACCOUNT_KEY, user);
+    const maps={favorite:new Map(), override:new Map(), upload:new Map()};
+    data.items.forEach(i=> maps[i.kind].set(i.key, i.value));
+    Object.values(loadLocal(scoped(PENDING_KEY), {})).forEach(o=> // endnu ikke sendt
+      o.value===null ? maps[o.kind].delete(o.key) : maps[o.kind].set(o.key, o.value));
+    saveLocal(scoped(FAVORITES_KEY), [...maps.favorite.keys()]);
+    saveLocal(scoped(OVERRIDES_KEY), Object.fromEntries(maps.override));
+    saveLocal(scoped(MY_SONGS_KEY), [...maps.upload.values()]);
+  } else removeLocal(ACCOUNT_KEY);
+  readAccountCache();
   renderAuthUI();
+}
+function readGuestData(){
+  return { favorites:loadLocal(FAVORITES_KEY, []), overrides:loadLocal(OVERRIDES_KEY, {}), songs:loadLocal(MY_SONGS_KEY, []) };
+}
+function hasGuestData(){
+  const g=readGuestData();
+  return !!(g.favorites.length || g.songs.length || Object.keys(g.overrides).length);
+}
+/* flytter gæstens ting over på kontoen; det, der allerede ligger på kontoen, vinder */
+function importGuestData(guest){
+  const own=new Set(loadMySongs().map(s=>s.t));
+  guest.songs.filter(s=>!own.has(s.t)).forEach(upsertMySong);
+  guest.favorites.forEach(k=> setFavorite(k, true));
+  Object.entries(guest.overrides).forEach(([k,v])=>{ if(!account.songOverrides[k]) setOverride(k, v); });
+  [FAVORITES_KEY, OVERRIDES_KEY, MY_SONGS_KEY].forEach(removeLocal);
 }
 function renderAuthUI(){
-  $("authStateText").textContent = account.guest ? "Gæst — dine sange gemmes kun i denne browser." : "Logget ind som "+account.name;
-  $("authToggleBtn").textContent = account.guest ? "Log ind / opret bruger" : "Log ud";
-  if(songResultsList.length) renderSongResults(songResultsList);
+  $("authStateText").textContent = user ? "Logget ind som "+user.name : "Gæst — dine sange gemmes kun i denne browser.";
+  $("authToggleBtn").textContent = user ? "Log ud" : "Log ind / opret bruger";
+  $("authCodeBtn").hidden = !user;
+  if(user) $("authPanel").hidden = true;
+  $("authImportRow").hidden = !hasGuestData();
+  if(!songResultsEl.hidden && !document.getElementById("ai-status")) renderSongResults(searchSongs(songSearchEl.value));
+  updateResetButton();
 }
+function showCode(intro){
+  $("authStatus").innerHTML = escapeHtml(intro)+" <b style=\"font-size:18px;letter-spacing:2px\">"+escapeHtml(user.code)+"</b> — brug den til at logge ind på dine andre enheder.";
+}
+$("authCodeBtn").onclick = ()=>{ if($("authStatus").textContent) $("authStatus").textContent=""; else showCode("Din kode:"); };
 $("authToggleBtn").onclick = async ()=>{
-  if(account.guest){
+  $("authStatus").textContent="";
+  if(!user){
     $("authPanel").hidden = !$("authPanel").hidden;
+    if(!$("authPanel").hidden) $("authInput").focus();
     return;
   }
-  await fetch("/api/auth",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({action:"logout"})}).catch(()=>{});
-  account = {guest:true, name:null, favorites:loadLocal(FAVORITES_KEY,[]), songOverrides:loadLocal(OVERRIDES_KEY,{})};
-  $("authPanel").hidden = true;
-  renderAuthUI();
+  try{
+    if(!await flushChanges()) throw new Error();
+    const resp=await fetch("/api/auth",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({action:"logout"})});
+    if(!resp.ok) throw new Error();
+  } catch(e){ $("authStatus").textContent="Kunne ikke logge ud, fordi der ikke er forbindelse. Prøv igen om lidt."; return; }
+  [PENDING_KEY, FAVORITES_KEY, OVERRIDES_KEY, MY_SONGS_KEY].forEach(k=> removeLocal(scoped(k)));
+  removeLocal(ACCOUNT_KEY);
+  user=null; setCurrentSong(null);
+  readAccountCache(); renderAuthUI();
 };
 let authMode="new";
 document.querySelectorAll("#authModeSeg button").forEach(b=> b.onclick=()=>{
   authMode=b.dataset.mode;
-  document.querySelectorAll("#authModeSeg button").forEach(x=>{ x.classList.toggle("on",x===b); x.setAttribute("aria-checked", x===b?"true":"false"); });
+  setSeg("#authModeSeg","mode",authMode);
   $("authInputLabel").textContent = authMode==="new" ? "Dit navn" : "Din kode";
   $("authInput").placeholder = authMode==="new" ? "fx Matias" : "8 tegn";
   $("authSubmitBtn").textContent = authMode==="new" ? "Opret bruger" : "Log ind";
   $("authStatus").textContent="";
 });
+$("authInput").addEventListener("keydown",e=>{ if(e.key==="Enter"){ e.preventDefault(); $("authSubmitBtn").click(); } });
 $("authSubmitBtn").onclick = async ()=>{
-  const val = $("authInput").value.trim();
-  if(!val) return;
-  $("authStatus").textContent="Vent lidt …";
+  const val=$("authInput").value.trim();
+  if(!val || $("authSubmitBtn").disabled) return;
+  $("authStatus").textContent="Vent lidt …"; $("authSubmitBtn").disabled=true;
   try{
-    const body = authMode==="new" ? {action:"signup", name:val} : {action:"login", code:val};
+    const isNew = authMode==="new";
+    const body = isNew ? {action:"signup", name:val} : {action:"login", code:val};
     const resp = await fetch("/api/auth",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
     const data = await resp.json();
     if(!resp.ok){ $("authStatus").textContent = data.error || "Noget gik galt."; return; }
-    $("authInput").value="";
-    if(authMode==="new"){
-      await loadAccount();
-      $("authStatus").innerHTML = "Din kode: <b style=\"font-size:18px;letter-spacing:2px\">"+escapeHtml(data.code)+"</b> — skriv den ned, den vises kun her!";
-    } else {
-      await loadAccount();
-      $("authPanel").hidden = true;
-    }
+    $("authInput").value=""; $("authStatus").textContent="";
+    const guest = $("authImport").checked && hasGuestData() ? readGuestData() : null;
+    setCurrentSong(null);
+    await loadAccount();
+    if(!user) throw new Error();
+    if(guest){ importGuestData(guest); renderAuthUI(); }
+    if(isNew) showCode("Din kode er");
   } catch(e){
     $("authStatus").textContent="Kunne ikke kontakte serveren.";
-  }
+  } finally { $("authSubmitBtn").disabled=false; }
 };
+document.addEventListener("visibilitychange",()=>{ // hent det, man har gemt på en anden enhed
+  if(!user) return;
+  if(document.visibilityState==="visible") loadAccount(); else flushChanges();
+});
+window.addEventListener("online",()=>{ if(user) flushChanges(); });
+
+/* favoritter og rettelser */
+function setFavorite(key, on){
+  if(account.favorites.includes(key)===on) return;
+  account.favorites = on ? [...account.favorites, key] : account.favorites.filter(k=>k!==key);
+  saveLocal(scoped(FAVORITES_KEY), account.favorites);
+  recordChange("favorite", key, on ? true : null);
+}
 function toggleFavorite(key, btnEl){
-  const i=account.favorites.indexOf(key);
-  if(i===-1) account.favorites.push(key); else account.favorites.splice(i,1);
-  const on=i===-1;
+  const on=!account.favorites.includes(key);
+  setFavorite(key, on);
   btnEl.classList.toggle("on",on); btnEl.textContent=on?"★":"☆";
   btnEl.setAttribute("aria-label",(on?"Fjern":"Tilføj")+" favorit");
-  saveLocal(FAVORITES_KEY, account.favorites);
-  syncAccountField("favorites", account.favorites);
 }
-let overrideSaveTimer=null;
-function scheduleOverrideSave(){
-  if(!currentSongKey) return;
-  clearTimeout(overrideSaveTimer);
-  overrideSaveTimer=setTimeout(()=>{
-    account.songOverrides[currentSongKey] = { c: $("inp").value, form: songForm||null, bpm:+$("bpm").value, bpc };
-    saveLocal(OVERRIDES_KEY, account.songOverrides);
-    syncAccountField("songOverrides", account.songOverrides);
-  }, 1200);
+function setOverride(key, value){
+  if(!value && !account.songOverrides[key]) return;
+  if(value) account.songOverrides[key]=value; else delete account.songOverrides[key];
+  saveLocal(scoped(OVERRIDES_KEY), account.songOverrides);
+  recordChange("override", key, value);
 }
+function setCurrentSong(s){
+  currentSong = s ? {key:songKey(s), orig:s} : null;
+  updateResetButton();
+}
+function updateResetButton(){ $("resetsong").hidden = !(currentSong && account.songOverrides[currentSong.key]); }
+/* kaldes kun, når brugeren selv retter noget — ikke når en sang blot åbnes */
+function saveOverride(){
+  if(!currentSong) return;
+  const o=currentSong.orig;
+  const v={ c: baseChordInput!=null? baseChordInput : $("inp").value, form: songForm||null, bpm:+$("bpm").value, bpc };
+  const same = v.c===o.c && v.bpm===(o.bpm||v.bpm) && v.bpc===(o.bpc||v.bpc) &&
+    JSON.stringify(v.form||[])===JSON.stringify(o.form||[]);
+  setOverride(currentSong.key, same? null : v);
+  updateResetButton();
+}
+$("resetsong").onclick=()=>{
+  if(!currentSong) return;
+  const s=currentSong.orig;
+  setOverride(currentSong.key, null);
+  chooseSong(s);
+};
 
 /* ---------- sangsøgning ---------- */
-const MY_SONGS_KEY = "klaver-akkorder:mine-sange";
-function loadMySongs(){
-  try{ const raw=localStorage.getItem(MY_SONGS_KEY); const list=raw?JSON.parse(raw):[]; return Array.isArray(list)?list:[]; }
-  catch(e){ return []; }
-}
-function saveMySongs(list){
-  try{ localStorage.setItem(MY_SONGS_KEY, JSON.stringify(list)); }
-  catch(e){ /* localStorage utilgængelig (privat tilstand e.l.) — springes stille over */ }
-  syncAccountField("uploads", list);
+function loadMySongs(){ return loadLocal(scoped(MY_SONGS_KEY), []); }
+function upsertMySong(song){
+  saveLocal(scoped(MY_SONGS_KEY), [...loadMySongs().filter(s=>s.t!==song.t), song]);
+  recordChange("upload", song.t, song);
 }
 function normalizeText(s){
   return s.toLowerCase()
@@ -1234,7 +1329,11 @@ function allSongs(){
 }
 function searchSongs(q){
   const nq=normalizeText(q.trim());
-  if(!nq) return [];
+  if(!nq){ // tomt søgefelt: vis det, man selv har gemt
+    const isFav=s=>account.favorites.includes(songKey(s));
+    const own=allSongs().filter(s=> s.mine || isFav(s));
+    return own.sort((a,b)=> isFav(b)-isFav(a)).slice(0,30);
+  }
   return allSongs().filter(s=> normalizeText(s.t).includes(nq) || normalizeText(s.a).includes(nq)).slice(0,8);
 }
 
@@ -1269,6 +1368,10 @@ function renderSongResults(list){
     } else showSongResults(false);
     return;
   }
+  if(!songSearchEl.value.trim()){
+    const head=document.createElement("li"); head.className="sr-empty"; head.textContent="Dine favoritter og egne sange";
+    songResultsEl.appendChild(head);
+  }
   list.forEach((s,i)=>{
     const li=document.createElement("li");
     li.setAttribute("role","option"); li.id="songopt-"+i; li.setAttribute("aria-selected","false");
@@ -1287,7 +1390,7 @@ function renderSongResults(list){
       li.appendChild(badge);
       const del=document.createElement("button"); del.type="button"; del.className="sr-del";
       del.setAttribute("aria-label","Slet "+s.t); del.textContent="×";
-      del.addEventListener("click",(e)=>{ e.stopPropagation(); deleteMySong(s.t); });
+      del.addEventListener("click",(e)=>{ e.stopPropagation(); deleteMySong(s); });
       li.appendChild(del);
     }
     li.addEventListener("mousedown",e=>e.preventDefault());
@@ -1368,9 +1471,8 @@ function applyFormMode(){
   parseInput();
 }
 function chooseSong(s){
-  currentSongKey = songKey(s);
-  const ov = account.songOverrides[currentSongKey];
-  const src = ov || s;
+  setCurrentSong(s);
+  const src = account.songOverrides[currentSong.key] || s;
   baseChordInput=src.c;
   songForm=Array.isArray(src.form)&&src.form.length? src.form : null;
   songLyrics=null; // katalog/AI-søgning bærer aldrig sangtekst — kun PDF-upload gør
@@ -1384,7 +1486,7 @@ function chooseSong(s){
   flashDisplay();
 }
 function loadUploadedSong(data){
-  currentSongKey = data.t ? songKey({t:data.t, a:data.a||""}) : null;
+  setCurrentSong(null); // en PDF er ikke en gemt sang, før man trykker "Gem som sang"
   fullFormOn=false; setSeg("#formseg","form","once");
   baseChordInput=data.c;
   songForm=Array.isArray(data.form)&&data.form.length? data.form : null;
@@ -1431,13 +1533,18 @@ $("pdffile").addEventListener("change", async ()=>{
     $("pdfstatus").textContent="Kunne ikke læse PDF'en.";
   }
 });
-function deleteMySong(title){
-  saveMySongs(loadMySongs().filter(s=>s.t!==title));
+function deleteMySong(s){
+  const key=songKey(s);
+  saveLocal(scoped(MY_SONGS_KEY), loadMySongs().filter(x=>x.t!==s.t));
+  recordChange("upload", s.t, null);
+  setFavorite(key, false);
+  setOverride(key, null);
+  if(currentSong && currentSong.key===key) setCurrentSong(null);
   renderSongResults(searchSongs(songSearchEl.value));
   songSearchEl.focus();
 }
 songSearchEl.addEventListener("input", ()=> renderSongResults(searchSongs(songSearchEl.value)));
-songSearchEl.addEventListener("focus", ()=>{ if(songSearchEl.value.trim()) renderSongResults(searchSongs(songSearchEl.value)); });
+songSearchEl.addEventListener("focus", ()=>{ renderSongResults(searchSongs(songSearchEl.value)); });
 songSearchEl.addEventListener("keydown",(e)=>{
   const items=songResultsEl.querySelectorAll("li[role=option]");
   if(e.key==="ArrowDown"){ if(!items.length) return; e.preventDefault(); highlightResult(Math.min(items.length-1, songResultsIdx+1)); }
@@ -1452,9 +1559,12 @@ $("savesong").onclick=()=>{
   const title=prompt("Gem sang som:");
   if(!title || !title.trim()) return;
   const t=title.trim();
-  const list=loadMySongs().filter(s=>s.t!==t);
-  list.push({t, a:"Min sang", c, bpm:+$("bpm").value, bpc});
-  saveMySongs(list);
+  const saved={t, a:"Min sang", c, bpm:+$("bpm").value, bpc};
+  upsertMySong(saved);
+  setOverride(songKey(saved), null);
+  baseChordInput=c; songForm=null; fullFormOn=false;
+  updateFormSegAvailability(); setSeg("#formseg","form","once"); updateViewStatus();
+  setCurrentSong(saved);
   songSearchEl.value=t;
 };
 
@@ -1502,9 +1612,7 @@ async function runAiSearch(q){
     const form=Array.isArray(data.form)&&data.form.length? data.form : null;
     const song={t:data.t||q, a:data.a||"Fundet af AI", c:data.c, bpm:(+data.bpm||90), bpc, form};
     showAiResult(song);
-    const list=loadMySongs().filter(s=>s.t!==song.t);
-    list.push({t:song.t, a:song.a, c:song.c, bpm:song.bpm, bpc:song.bpc, form:song.form});
-    saveMySongs(list); // cachet lokalt, så samme sang ikke koster et nyt AI-opslag
+    upsertMySong(song); // gemt lokalt, så samme sang ikke koster et nyt AI-opslag
   } catch(e){
     if(seq===aiSearchSeq) showAiStatus("Kunne ikke kontakte AI-søgningen.");
   }
@@ -1568,13 +1676,14 @@ function stopPlay(){
   if($("beatdot")) $("beatdot").className="";
 }
 $("play").onclick=()=> playing? stopPlay() : startPlay();
-$("bpm").addEventListener("input",e=>{ $("bpmval").textContent=e.target.value; writeURL(); });
+$("bpm").addEventListener("input",e=>{ $("bpmval").textContent=e.target.value; writeURL(); saveOverride(); });
 document.addEventListener("keydown",e=>{ if(e.code==="Space" && e.target.tagName!=="INPUT"){ e.preventDefault(); $("play").click(); }});
 
 /* ---------- init ---------- */
 window.addEventListener("hashchange", ()=>{ readURL(); parseInput(); });
 readURL();
 parseInput();
+readAccountCache();
 loadAccount();
 </script>
 </body>
