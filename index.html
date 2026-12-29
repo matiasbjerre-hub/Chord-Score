@@ -773,13 +773,13 @@ function applyInstrumentUI(){
 }
 
 /* ---------- render ---------- */
-function setActive(i){
+function setActive(i, foelg=false){   // foelg: rul siden, så akkorden er synlig (kun under afspilning)
   active=i;
   stopNoteSequence();
   const item=song[i], nameEl=$("curname"), det=$("details"), big=$("bigkb");
   if(!item || item.error){
     nameEl.textContent = item? "„"+item.sym+"“ — kunne ikke tolkes" : "—";
-    det.innerHTML=""; big.innerHTML=""; markMini(i); return;
+    det.innerHTML=""; big.innerHTML=""; markMini(i,foelg); return;
   }
   const v=getV(i);
   nameEl.innerHTML = (item.section?`<span class="secbadge">${item.section}</span> `:"")
@@ -807,7 +807,7 @@ function setActive(i){
       `<div><span>Højre hånd:</span> <span class="fingerchip">${v.rh.join(" - ")}</span></div>`+
       `<div><span>Venstre hånd:</span> <span class="fingerchip">${v.lh.join(" - ")}</span></div>`+moveLine;
   }
-  markMini(i);
+  markMini(i,foelg);
 }
 let seqTimer=null;
 function stopNoteSequence(){
@@ -840,12 +840,12 @@ function playNoteSequence(){
   tick();
 }
 $("bigkb").addEventListener("click", playNoteSequence);
-function markMini(i){
+function markMini(i, foelg){
   const btns=$("minis").querySelectorAll(".mini");
   btns.forEach(b=>{
     const on=(+b.dataset.idx===i);
     b.classList.toggle("active",on);
-    if(on && b.scrollIntoView) b.scrollIntoView({block:"nearest",inline:"nearest"});
+    if(on && foelg && b.scrollIntoView) b.scrollIntoView({block:"nearest",inline:"nearest"});
   });
 }
 function escapeHtml(s){
@@ -1657,7 +1657,7 @@ function visLoop(){
   const now=ac().currentTime;
   while(visQ.length && visQ[0].t<=now){
     const e=visQ.shift();
-    if(e.idx>=0 && e.idx!==active) setActive(e.idx);
+    if(e.idx>=0 && e.idx!==active) setActive(e.idx,true);
     const d=$("beatdot"); d.className = e.acc?"acc":"on";
     setTimeout(()=>{ if($("beatdot")) $("beatdot").className=""; },90);
   }
